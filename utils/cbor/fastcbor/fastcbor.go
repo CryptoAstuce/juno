@@ -62,33 +62,47 @@ func UnmarshalFirst[T any](data []byte, dst *T) ([]byte, error) {
 	return rest, nil
 }
 
-// UnmarshalWithFallback decodes data into v with fastcbor and, if that cannot, with cbor.Unmarshal.
+// UnmarshalWithFallback reads one record using the configured decoder and rejects trailing bytes.
 func UnmarshalWithFallback[T any](data []byte, v *T) error {
+	logger := fallbackLogger.Load()
+	if logger == nil {
+		return cbor.Unmarshal(data, v)
+	}
 	err := Unmarshal(data, v)
 	if err == nil || errors.Is(err, ErrExtraneousData) {
 		return err
 	}
-	warnFallback[T](err)
+	warnFallback[T](*logger, err)
 	return cbor.Unmarshal(data, v)
 }
 
-// UnmarshalFirstWithFallback decodes the first item of data into v with fastcbor and, if that
-// cannot, with cbor.UnmarshalFirst. It returns the bytes after the item.
+// UnmarshalFirstWithFallback reads the first record using the configured decoder and returns the
+// remaining bytes.
 func UnmarshalFirstWithFallback[T any](data []byte, v *T) ([]byte, error) {
+	logger := fallbackLogger.Load()
+	if logger == nil {
+		return cbor.UnmarshalFirst(data, v)
+	}
 	rest, err := UnmarshalFirst(data, v)
 	if err == nil {
 		return rest, nil
 	}
-	warnFallback[T](err)
+	warnFallback[T](*logger, err)
 	return cbor.UnmarshalFirst(data, v)
 }
 
 var fallbackLogger atomic.Pointer[log.StructuredLogger]
 
-// SetFallbackLogger sets where a decode that falls back from fastcbor is reported, sampled so that
-// a hot path cannot flood the log. Call it once, at startup.
+// ConfigureFastReads sets the process-wide decoder mode at startup. When disabled,
+// UnmarshalWithFallback and UnmarshalFirstWithFallback use fxamacker directly. When enabled,
+// the supplied logger reports sampled fallbacks.
 // todo(danielntmd): It reports errors only, not a wrong value returned without one.
-func SetFallbackLogger(l log.StructuredLogger) {
+func ConfigureFastReads(enabled bool, l log.StructuredLogger) {
+	if !enabled {
+		fallbackLogger.Store(nil)
+		return
+	}
+
 	const (
 		interval   = time.Minute
 		first      = 5
@@ -98,9 +112,9 @@ func SetFallbackLogger(l log.StructuredLogger) {
 	fallbackLogger.Store(&l)
 }
 
-func warnFallback[T any](err error) {
-	if l := fallbackLogger.Load(); l != nil {
-		(*l).Warn("cbor: fastcbor failed, decoding with fxamacker",
+func warnFallback[T any](l log.StructuredLogger, err error) {
+	if l != nil {
+		l.Warn("cbor: fastcbor failed, decoding with fxamacker",
 			zap.String("type", reflect.TypeFor[T]().String()), zap.Error(err))
 	}
 }
