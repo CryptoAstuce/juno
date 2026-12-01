@@ -1,6 +1,7 @@
 package feeder_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,8 +15,11 @@ import (
 	"github.com/NethermindEth/juno/clients/feeder"
 	"github.com/NethermindEth/juno/core/felt"
 	"github.com/NethermindEth/juno/starknet"
+	"github.com/NethermindEth/juno/utils/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 const (
@@ -1394,4 +1398,140 @@ func TestClientConcurrentRequests(t *testing.T) {
 
 	wg.Wait()
 	assert.Equal(t, initialDefaultTimeout, http.DefaultClient.Timeout)
+}
+
+// retryTimeouts returns the newHTTPTimeout reported by each logged retry.
+func retryTimeouts(logs *observer.ObservedLogs) []string {
+	entries := logs.FilterMessage("Failed query to feeder, retrying...").All()
+	timeouts := make([]string, len(entries))
+	for i := range entries {
+		timeouts[i], _ = entries[i].ContextMap()["newHTTPTimeout"].(string)
+	}
+	return timeouts
+}
+
+func newObservedClient(
+	t *testing.T,
+	handler http.HandlerFunc,
+	maxRetries int,
+) (*feeder.Client, *observer.ObservedLogs) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	feederURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	client := feeder.NewClient(
+		feederURL,
+		feeder.WithLogger(log.NewZapLoggerWithCore(core)),
+		feeder.WithTimeouts([]time.Duration{100 * time.Millisecond, time.Second, 2 * time.Second}, false),
+		feeder.WithMaxRetries(maxRetries),
+		feeder.WithBackoff(feeder.NopBackoff),
+		feeder.WithMinWait(time.Millisecond),
+	)
+	return client, logs
+}
+
+func TestErrorStatusesDoNotGrowTimeout(t *testing.T) {
+	for _, status := range []int{
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			const maxRetries = 3
+			client, logs := newObservedClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}, maxRetries)
+
+			// Concurrent callers share the timeout, as the sync workers and pollers do.
+			var wg sync.WaitGroup
+			for range 3 {
+				wg.Go(func() {
+					_, err := client.Block(t.Context(), "1")
+					assert.EqualError(t, err, strconv.Itoa(status)+" "+http.StatusText(status))
+				})
+			}
+			wg.Wait()
+
+			timeouts := retryTimeouts(logs)
+			require.Len(t, timeouts, 3*(maxRetries+1))
+			for _, got := range timeouts {
+				assert.Equal(t, "100ms", got)
+			}
+		})
+	}
+}
+
+func TestClientTimeoutGrowsTimeout(t *testing.T) {
+	var requests atomic.Int32
+	client, logs := newObservedClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			time.Sleep(300 * time.Millisecond)
+		}
+		_, _ = w.Write([]byte(`{"block_hash": "0x123", "block_number": 1}`))
+	}, 1)
+
+	_, err := client.Block(t.Context(), "1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"1s"}, retryTimeouts(logs))
+}
+
+func TestCallerCancellationDoesNotRetryOrGrowTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		ctx     func(t *testing.T, arrived <-chan struct{}) context.Context
+		wantErr error
+	}{
+		{
+			name: "cancelled",
+			ctx: func(t *testing.T, arrived <-chan struct{}) context.Context {
+				ctx, cancel := context.WithCancel(t.Context())
+				go func() {
+					<-arrived
+					cancel()
+				}()
+				return ctx
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "deadline shorter than the gateway timeout",
+			ctx: func(t *testing.T, _ <-chan struct{}) context.Context {
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			arrived := make(chan struct{}, 1)
+			client, logs := newObservedClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					arrived <- struct{}{}
+					<-r.Context().Done()
+					return
+				}
+				w.WriteHeader(http.StatusBadGateway)
+			}, 3)
+
+			_, err := client.Block(tt.ctx(t, arrived), "1")
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, int32(1), requests.Load(), "a request the caller gave up on must not be retried")
+			assert.Empty(t, retryTimeouts(logs))
+
+			// A later failure still reports the initial timeout.
+			_, err = client.Block(t.Context(), "1")
+			require.Error(t, err)
+			for _, got := range retryTimeouts(logs) {
+				assert.Equal(t, "100ms", got)
+			}
+		})
+	}
 }
